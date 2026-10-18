@@ -1,4 +1,5 @@
 import { css, html, LitElement } from "lit";
+import { hexToBech32Address } from "../lib/bech32.ts";
 import { syncProfileBackups } from "../lib/backup.ts";
 import type { SovereignProfile } from "../lib/storage.ts";
 import { decrypt, encrypt, loadProfile, loadProfileByDid, saveProfile } from "../lib/storage.ts";
@@ -9,7 +10,11 @@ type Cip30Provider = {
 
 type Cip30EnabledApi = {
   getChangeAddress?: () => Promise<string>;
+  getUsedAddresses?: () => Promise<string[]>;
+  getUnusedAddresses?: () => Promise<string[]>;
+  getRewardAddresses?: () => Promise<string[]>;
   getPubKey?: () => Promise<string>;
+  signData?: (address: string, payloadHex: string) => Promise<{ signature: string; key: string }>;
 };
 
 type CardanoWindow = Window & {
@@ -379,9 +384,11 @@ export class WalletConnect extends LitElement {
 
       const existingProfile = await loadProfileByDid(did);
       const profileToPersist = existingProfile ?? defaultProfile;
+      const vaultKey = await this._deriveVaultKey(api, did);
 
       // Privacy + zero-cost Tier 0: encrypted local profile/session, no transaction or funds required.
-      await saveProfile({ ...profileToPersist, walletPublicKey: hashBytes });
+      // Re-saving under the signature-derived key migrates records written with the old public-data key.
+      await saveProfile({ ...profileToPersist, walletPublicKey: vaultKey });
       const profile = await loadProfile();
       this.did = did;
       this.profile = profile;
@@ -422,6 +429,52 @@ export class WalletConnect extends LitElement {
     } finally {
       this.isConnecting = false;
     }
+  }
+
+  // Ed25519 signatures are deterministic, so only this wallet can recreate the same key on any device.
+  private async _deriveVaultKey(api: Cip30EnabledApi, did: string): Promise<Uint8Array> {
+    if (typeof api.signData !== "function") {
+      throw new Error("Wallet does not support signData; cannot derive a vault key");
+    }
+    // Reward address first: it is the most stable per wallet, and each address yields a different key.
+    const candidates: string[] = [];
+    for (const read of [
+      api.getRewardAddresses,
+      api.getUsedAddresses,
+      api.getUnusedAddresses,
+      api.getChangeAddress,
+    ]) {
+      if (typeof read !== "function") continue;
+      const result = await read.call(api).catch(() => null);
+      for (const value of Array.isArray(result) ? result : [result]) {
+        if (typeof value !== "string" || !value) continue;
+        // Some wallets only accept bech32 in signData, so try it right after the hex form.
+        for (const form of [value, hexToBech32Address(value)]) {
+          if (form && !candidates.includes(form)) candidates.push(form);
+        }
+      }
+    }
+    if (!candidates.length) throw new Error("Wallet returned no address for key derivation");
+    const challenge = new TextEncoder().encode(`sovereignlink:vault-key:v1:${did}`);
+    const payloadHex = Array.from(challenge, (b) => b.toString(16).padStart(2, "0")).join("");
+    let signature: string | null = null;
+    let lastError: unknown;
+    for (const address of candidates) {
+      try {
+        signature = (await api.signData(address, payloadHex)).signature;
+        break;
+      } catch (error) {
+        lastError = error;
+        console.warn("[WalletConnect] signData rejected for an address, trying next:", error);
+      }
+    }
+    if (!signature) {
+      const info = (lastError as { info?: string } | undefined)?.info;
+      throw lastError instanceof Error ? lastError : new Error(info ?? "signData failed");
+    }
+    return new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`vault-key:v1:${signature}`)),
+    );
   }
 
   async createSessionToken(did: string): Promise<void> {
