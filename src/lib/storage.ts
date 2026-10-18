@@ -18,6 +18,7 @@ export type BackupStore = "ipfs" | "local" | "temporary";
 
 export type BackupSnapshotMetadata = {
   source: BackupStore;
+  provider?: string;
   cid?: string;
   ciphertextHash: string;
   profileVersion: number;
