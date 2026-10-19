@@ -243,7 +243,7 @@ void Layout;
     };
 
     const applyBackupStatus = (detail: {
-      preferredSource?: "ipfs" | "local" | "temporary";
+      preferredSource?: "ipfs" | "local" | "temporary" | "nostr";
       diverged?: boolean;
       lastSyncedAt?: number;
     }) => {
@@ -252,9 +252,11 @@ void Layout;
       backupSourceEl.textContent =
         preferred === "ipfs"
           ? "IPFS primary"
-          : preferred === "temporary"
-            ? "Session fallback"
-            : "Local fallback";
+          : preferred === "nostr"
+            ? "Nostr relays primary"
+            : preferred === "temporary"
+              ? "Session fallback"
+              : "Local fallback";
       backupDivergenceEl.textContent = detail.diverged ? "Needs manual restore choice" : "Aligned";
       backupLastSyncEl.textContent = detail.lastSyncedAt
         ? new Date(detail.lastSyncedAt).toLocaleTimeString()

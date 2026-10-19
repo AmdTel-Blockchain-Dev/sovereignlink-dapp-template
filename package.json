@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@astrojs/lit": "^4.0.0",
+    "@noble/curves": "^2.4.0",
     "astro": "^5.0.0",
     "lit": "^3.0.0",
     "open-props": "^1.7.0"

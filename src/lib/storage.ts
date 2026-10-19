@@ -14,7 +14,7 @@ export type SovereignProfile = {
 };
 
 type VaultRecord = { id: string; ciphertext: string; walletKeyB64: string };
-export type BackupStore = "ipfs" | "local" | "temporary";
+export type BackupStore = "ipfs" | "local" | "temporary" | "nostr";
 
 export type BackupSnapshotMetadata = {
   source: BackupStore;

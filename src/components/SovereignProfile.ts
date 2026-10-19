@@ -301,7 +301,12 @@ export class SovereignProfile extends LitElement {
     const syncedAt = status.lastSyncedAt
       ? new Date(status.lastSyncedAt).toLocaleTimeString()
       : "never";
-    const sourceLabel = status.preferredSource === "ipfs" ? "IPFS" : "Local";
+    const sourceLabel =
+      status.preferredSource === "ipfs"
+        ? "IPFS"
+        : status.preferredSource === "nostr"
+          ? "Nostr"
+          : "Local";
     const diverged = status.diverged ? "diverged" : "aligned";
     return `Backup source: ${sourceLabel} (${diverged}), last sync ${syncedAt}`;
   }
