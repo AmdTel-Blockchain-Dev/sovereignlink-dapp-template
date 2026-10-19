@@ -438,12 +438,13 @@ export class WalletConnect extends LitElement {
     }
     // Reward address first: it is the most stable per wallet, and each address yields a different key.
     const candidates: string[] = [];
-    for (const read of [
+    const readers: Array<(() => Promise<string | string[]>) | undefined> = [
       api.getRewardAddresses,
       api.getUsedAddresses,
       api.getUnusedAddresses,
       api.getChangeAddress,
-    ]) {
+    ];
+    for (const read of readers) {
       if (typeof read !== "function") continue;
       const result = await read.call(api).catch(() => null);
       for (const value of Array.isArray(result) ? result : [result]) {
