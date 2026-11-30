@@ -52,13 +52,13 @@ Open the network URL printed by Astro on the phone and allow the port through yo
 4. Start Astro on the computer, bound to localhost:
 
    ```bash
-   npm run dev -- --host 127.0.0.1 --port 4322 --strictPort
+   npm run dev -- --host 127.0.0.1 --port 4321 --strictPort
    ```
 
 5. In another terminal, enable the private proxy. Your installation may require `sudo` or a configured Tailscale operator:
 
    ```bash
-   sudo tailscale serve --bg 4322
+   sudo tailscale serve --bg 4321
    tailscale serve status
    ```
 
