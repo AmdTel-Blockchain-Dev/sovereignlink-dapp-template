@@ -1,8 +1,17 @@
 import { css, html, LitElement } from "lit";
 import { hexToBech32Address } from "../lib/bech32.ts";
 import { syncProfileBackups } from "../lib/backup.ts";
+import { recoverNostrBackup } from "../lib/providers/nostr.ts";
 import type { SovereignProfile } from "../lib/storage.ts";
-import { decrypt, encrypt, loadProfile, loadProfileByDid, saveProfile } from "../lib/storage.ts";
+import {
+  createNextProfileRevision,
+  decrypt,
+  encrypt,
+  ensureProfileRevision,
+  loadProfile,
+  loadProfileByDid,
+  saveProfile,
+} from "../lib/storage.ts";
 
 type Cip30Provider = {
   enable: () => Promise<unknown>;
@@ -24,6 +33,7 @@ type CardanoWindow = Window & {
 type SessionRecord = { id: "session"; ciphertext: string };
 type ProfileRecord = { id: "me"; walletKeyB64: string };
 const FORCE_LOGOUT_KEY = "sovereignlink-force-logout";
+type ProfileConflictChoice = CustomEvent<{ source: "local" | "nostr" }>;
 
 /**
  * WalletConnect – Lit island for connecting a Cardano wallet (Mesh SDK).
@@ -38,6 +48,8 @@ export class WalletConnect extends LitElement {
     did: { type: String },
     sessionToken: { type: String },
     isLoggedIn: { type: Boolean },
+    lastScanAt: { state: true },
+    diagnosticsMessage: { state: true },
     detectedWallets: { state: true },
     profile: { state: true },
   };
@@ -117,6 +129,51 @@ export class WalletConnect extends LitElement {
       color: var(--color-text-muted);
       overflow-wrap: anywhere;
     }
+    details {
+      border-block-start: var(--border-size-1) solid var(--color-border);
+      padding-block-start: var(--size-2);
+    }
+    summary {
+      cursor: pointer;
+      color: var(--color-text-muted);
+      font-size: var(--font-size-1);
+    }
+    .diagnostics {
+      display: grid;
+      gap: var(--size-2);
+      margin-block-start: var(--size-2);
+    }
+    .diagnostics-output {
+      margin: 0;
+      padding: var(--size-2);
+      border-radius: var(--radius-2);
+      background: var(--surface-1);
+      color: var(--color-text-muted);
+      font: var(--font-size-0) / var(--font-lineheight-3) var(--font-mono);
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+    }
+    .diagnostics-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--size-2);
+    }
+    .setup-guide {
+      display: grid;
+      gap: var(--size-2);
+      padding-block-start: var(--size-2);
+      border-block-start: var(--border-size-1) solid var(--color-border);
+    }
+    .setup-guide p {
+      margin: 0;
+      color: var(--color-text-muted);
+      font-size: var(--font-size-1);
+      line-height: var(--font-lineheight-3);
+    }
+    .setup-guide a {
+      color: var(--color-brand-strong);
+      font-weight: var(--font-weight-6);
+    }
     @media (width <= 48rem) {
       .wallet-panel {
         padding: var(--size-3);
@@ -139,12 +196,15 @@ export class WalletConnect extends LitElement {
   declare did: string;
   declare sessionToken: string | null;
   declare isLoggedIn: boolean;
+  declare lastScanAt: number;
+  declare diagnosticsMessage: string;
   declare profile: SovereignProfile | null;
   declare detectedWallets: string[];
   private _walletScanTimer: number | undefined;
+  private _verificationKey: Uint8Array | null = null;
+  private _conflictRemoteProfile: SovereignProfile | null = null;
 
   private readonly _handleConnectClick = () => {
-    console.log("[WalletConnect] Direct button click fired");
     void this._connect(this.isLoggedIn && !!this.sessionToken);
   };
 
@@ -152,16 +212,28 @@ export class WalletConnect extends LitElement {
     const select = event.currentTarget as HTMLSelectElement;
     this.selectedWallet = select.value;
     this.status = this.selectedWallet ? "Ready to connect" : "Select a wallet";
-    console.log("[WalletConnect] Selected wallet changed:", this.selectedWallet);
   };
 
   private readonly _handleRefreshClick = () => {
-    console.log("[WalletConnect] Manual wallet scan requested");
     this._scanForWallets();
+  };
+
+  private readonly _handleCopyDiagnosticsClick = () => {
+    void this._copyDiagnostics();
   };
 
   private readonly _handleLogoutRequested = () => {
     void this.logout();
+  };
+
+  private readonly _handleProfileConflictChoice = (event: Event) => {
+    void this._resolveProfileConflict((event as ProfileConflictChoice).detail?.source);
+  };
+
+  private readonly _handleProfileVerificationRetry = () => {
+    if (this.profile && this._verificationKey) {
+      void this._verifyProfileWithNostr(this.profile, this._verificationKey);
+    }
   };
 
   constructor() {
@@ -173,9 +245,10 @@ export class WalletConnect extends LitElement {
     this.did = "";
     this.sessionToken = null;
     this.isLoggedIn = false;
+    this.lastScanAt = 0;
+    this.diagnosticsMessage = "";
     this.profile = null;
     this.detectedWallets = [];
-    console.log("[WalletConnect] Constructor called - component instantiating");
   }
 
   private _fromBase64(value: string): Uint8Array {
@@ -205,7 +278,6 @@ export class WalletConnect extends LitElement {
 
   override connectedCallback() {
     super.connectedCallback();
-    console.log("[WalletConnect] connectedCallback - component mounted to DOM");
     this.status = "Scanning for wallets...";
     this._scanForWallets();
 
@@ -219,6 +291,8 @@ export class WalletConnect extends LitElement {
     const button = this.shadowRoot?.getElementById("connect-wallet-button");
     const select = this.shadowRoot?.getElementById("wallet-select");
     const refreshButton = this.shadowRoot?.getElementById("refresh-wallets-button");
+    const diagnosticsScanButton = this.shadowRoot?.getElementById("diagnostics-scan-button");
+    const diagnosticsCopyButton = this.shadowRoot?.getElementById("diagnostics-copy-button");
     if (button instanceof HTMLButtonElement) {
       button.addEventListener("click", this._handleConnectClick);
     }
@@ -229,6 +303,12 @@ export class WalletConnect extends LitElement {
 
     if (refreshButton instanceof HTMLButtonElement) {
       refreshButton.addEventListener("click", this._handleRefreshClick);
+    }
+    if (diagnosticsScanButton instanceof HTMLButtonElement) {
+      diagnosticsScanButton.addEventListener("click", this._handleRefreshClick);
+    }
+    if (diagnosticsCopyButton instanceof HTMLButtonElement) {
+      diagnosticsCopyButton.addEventListener("click", this._handleCopyDiagnosticsClick);
     }
 
     if (typeof window !== "undefined") {
@@ -246,6 +326,8 @@ export class WalletConnect extends LitElement {
         this._scanForWallets();
       }, 1500);
       window.addEventListener("logout-requested", this._handleLogoutRequested);
+      window.addEventListener("profile-conflict-choice", this._handleProfileConflictChoice);
+      window.addEventListener("profile-verification-retry", this._handleProfileVerificationRetry);
     }
 
     void this.validateSession();
@@ -255,6 +337,8 @@ export class WalletConnect extends LitElement {
     const button = this.shadowRoot?.getElementById("connect-wallet-button");
     const select = this.shadowRoot?.getElementById("wallet-select");
     const refreshButton = this.shadowRoot?.getElementById("refresh-wallets-button");
+    const diagnosticsScanButton = this.shadowRoot?.getElementById("diagnostics-scan-button");
+    const diagnosticsCopyButton = this.shadowRoot?.getElementById("diagnostics-copy-button");
     if (button instanceof HTMLButtonElement) {
       button.removeEventListener("click", this._handleConnectClick);
     }
@@ -266,11 +350,19 @@ export class WalletConnect extends LitElement {
     if (refreshButton instanceof HTMLButtonElement) {
       refreshButton.removeEventListener("click", this._handleRefreshClick);
     }
+    if (diagnosticsScanButton instanceof HTMLButtonElement) {
+      diagnosticsScanButton.removeEventListener("click", this._handleRefreshClick);
+    }
+    if (diagnosticsCopyButton instanceof HTMLButtonElement) {
+      diagnosticsCopyButton.removeEventListener("click", this._handleCopyDiagnosticsClick);
+    }
 
     if (typeof window !== "undefined") {
       window.removeEventListener("focus", this._scanForWallets);
       window.removeEventListener("load", this._scanForWallets);
       window.removeEventListener("logout-requested", this._handleLogoutRequested);
+      window.removeEventListener("profile-conflict-choice", this._handleProfileConflictChoice);
+      window.removeEventListener("profile-verification-retry", this._handleProfileVerificationRetry);
       if (this._walletScanTimer !== undefined) {
         window.clearInterval(this._walletScanTimer);
         this._walletScanTimer = undefined;
@@ -295,16 +387,14 @@ export class WalletConnect extends LitElement {
   }
 
   private _scanForWallets = () => {
-    const providerKeys = Object.keys(this._providers);
     const wallets = this._availableWallets;
 
     this.detectedWallets = wallets;
+    this.lastScanAt = Date.now();
 
     if (!wallets.length) {
       this.selectedWallet = "";
       this.status = "No CIP-30 wallet detected";
-      console.log("[WalletConnect] Raw cardano keys:", providerKeys);
-      console.log("[WalletConnect] No wallet providers with enable() found");
       return;
     }
 
@@ -316,46 +406,68 @@ export class WalletConnect extends LitElement {
       this.status = this.selectedWallet ? "Ready to connect" : "Select a wallet";
     }
 
-    console.log("[WalletConnect] Raw cardano keys:", providerKeys);
-    console.log("[WalletConnect] Available wallets:", wallets);
   };
 
+  private get _diagnosticsReport(): string {
+    if (typeof window === "undefined") return "Browser diagnostics unavailable during server rendering.";
+    const wallets = this._availableWallets;
+    const injected = Object.keys(this._providers);
+    const secure = window.isSecureContext;
+    const context = /android/i.test(navigator.userAgent)
+      ? "Android"
+      : /iphone|ipad|ipod/i.test(navigator.userAgent)
+        ? "iOS"
+        : "Desktop or other device";
+    return [
+      "SovereignLink wallet diagnostics",
+      `Device: ${context}`,
+      `Browser: ${navigator.userAgent}`,
+      `Page origin: ${window.location.origin}`,
+      `Secure context: ${secure ? "yes" : "no"}`,
+      `Injected Cardano keys: ${injected.length ? injected.join(", ") : "none"}`,
+      `CIP-30 providers: ${wallets.length ? wallets.join(", ") : "none detected"}`,
+      `Last scan: ${this.lastScanAt ? new Date(this.lastScanAt).toISOString() : "not scanned"}`,
+      "Wallet addresses, signatures, keys and profile data are not included.",
+    ].join("\n");
+  }
+
+  private async _copyDiagnostics(): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(this._diagnosticsReport);
+      this.diagnosticsMessage = "Diagnostics copied. It contains no wallet addresses or secrets.";
+    } catch {
+      this.diagnosticsMessage = "Copy was blocked by the browser. Open diagnostics and select the report text.";
+    }
+  }
+
   private async _connect(forceVerify = false) {
-    console.log("[WalletConnect] _connect() called");
     if (!forceVerify && (await this.validateSession())) {
       this.status = "Logged in";
       return;
     }
     if (this.isConnecting) {
-      console.log("[WalletConnect] Already connecting, skipping");
       return;
     }
     this.isConnecting = true;
     this.status = "Connecting...";
-    console.log("[WalletConnect] Set status to Connecting...");
 
     const wallets = this._availableWallets;
     this.detectedWallets = wallets;
-    console.log("[WalletConnect] Available wallets detected:", wallets);
     if (!wallets.length) {
-      console.error("[WalletConnect] No CIP-30 wallet detected");
       this.status = "No CIP-30 wallet detected";
       this.isConnecting = false;
       return;
     }
 
     const selected = this.selectedWallet || wallets[0];
-    console.log("[WalletConnect] Selected wallet:", selected);
     const provider = this._providers[selected];
     if (!provider) {
-      console.error("[WalletConnect] Wallet provider unavailable");
       this.status = "Wallet provider unavailable";
       this.isConnecting = false;
       return;
     }
 
     try {
-      console.log("[WalletConnect] Calling provider.enable()...");
       const api = (await provider.enable()) as Cip30EnabledApi;
       this.walletName = selected;
 
@@ -383,22 +495,37 @@ export class WalletConnect extends LitElement {
       };
 
       const existingProfile = await loadProfileByDid(did);
-      const profileToPersist = existingProfile ?? defaultProfile;
       const vaultKey = await this._deriveVaultKey(api, did);
+      let recoveredProfile: SovereignProfile | null = null;
+      let profileSource = existingProfile ? "local IndexedDB" : "new profile";
+      if (!existingProfile) {
+        this.status = "Searching Nostr for a wallet backup...";
+        const ciphertext = await recoverNostrBackup(vaultKey);
+        if (ciphertext) {
+          const restored = (await decrypt(ciphertext, vaultKey)) as SovereignProfile;
+          if (restored.did !== did) throw new Error("Nostr backup belongs to a different wallet identity");
+          recoveredProfile = restored;
+          profileSource = "Nostr relay";
+        }
+      }
+      const profileToPersist = await ensureProfileRevision(
+        existingProfile ?? recoveredProfile ?? defaultProfile,
+      );
 
       // Privacy + zero-cost Tier 0: encrypted local profile/session, no transaction or funds required.
       // Re-saving under the signature-derived key migrates records written with the old public-data key.
       await saveProfile({ ...profileToPersist, walletPublicKey: vaultKey });
       const profile = await loadProfile();
+      if (!profile) throw new Error("Unable to load the active profile after saving it");
       this.did = did;
       this.profile = profile;
+      this._verificationKey = vaultKey;
       await this.createSessionToken(this.did);
       if (typeof window !== "undefined") {
         window.localStorage.removeItem(FORCE_LOGOUT_KEY);
       }
       this.isLoggedIn = true;
-      this.status = "Connected";
-      console.log("[WalletConnect] ✓ Connected to wallet:", selected);
+      this.status = "Verifying profile with Nostr...";
       this.dispatchEvent(
         new CustomEvent("wallet-connected", {
           detail: { wallet: selected },
@@ -408,27 +535,132 @@ export class WalletConnect extends LitElement {
       );
       this.dispatchEvent(
         new CustomEvent("profile-ready", {
-          detail: { did, profile },
+          detail: { did, profile, verified: false },
           bubbles: true,
           composed: true,
         }),
       );
-      if (profile) {
-        const backup = await syncProfileBackups(profile);
-        this.dispatchEvent(
-          new CustomEvent("backup-status-updated", {
-            detail: { backup: backup.status },
-            bubbles: true,
-            composed: true,
-          }),
-        );
-      }
+      await this._verifyProfileWithNostr(profileToPersist, vaultKey, profileSource);
     } catch (error) {
       console.error("[WalletConnect] Connection rejected:", error);
-      this.status = "Connection rejected";
+      this.status = error instanceof Error ? error.message : "Connection rejected";
     } finally {
       this.isConnecting = false;
     }
+  }
+
+  private _emitProfileVerification(detail: {
+    state: "verified" | "verifying" | "unavailable" | "conflict";
+    profile?: SovereignProfile;
+    remoteProfile?: SovereignProfile;
+    message?: string;
+  }): void {
+    this.dispatchEvent(
+      new CustomEvent("profile-verification", {
+        detail,
+        bubbles: true,
+        composed: true,
+      }),
+    );
+  }
+
+  private async _finishProfileVerification(
+    profile: SovereignProfile,
+    source: string,
+  ): Promise<void> {
+    if (!this._verificationKey) throw new Error("Wallet key unavailable after profile verification");
+    await saveProfile({ ...profile, walletPublicKey: this._verificationKey });
+    this.profile = profile;
+    this.status = "Connected";
+    this._conflictRemoteProfile = null;
+    this._emitProfileVerification({ state: "verified", profile });
+    try {
+      const backup = await syncProfileBackups(profile);
+      this.dispatchEvent(
+        new CustomEvent("backup-status-updated", {
+          detail: { backup: backup.status },
+          bubbles: true,
+          composed: true,
+        }),
+      );
+    } catch (error) {
+      console.warn("[WalletConnect] Profile verified; backup sync failed", error);
+    }
+    console.info("[WalletConnect] Profile verified", {
+      wallet: this.walletName,
+      source,
+      revision: profile.revisionHash,
+    });
+  }
+
+  private async _verifyProfileWithNostr(
+    localProfile: SovereignProfile,
+    vaultKey: Uint8Array,
+    localSource = "local IndexedDB",
+  ): Promise<void> {
+    this._verificationKey = vaultKey;
+    this.status = "Verifying profile with Nostr...";
+    this._emitProfileVerification({ state: "verifying", profile: localProfile });
+    try {
+      const local = await ensureProfileRevision(localProfile);
+      const ciphertext = await recoverNostrBackup(vaultKey);
+      if (!ciphertext) {
+        await this._finishProfileVerification(local, localSource);
+        return;
+      }
+
+      const remote = await ensureProfileRevision((await decrypt(ciphertext, vaultKey)) as SovereignProfile);
+      if (remote.did !== local.did) throw new Error("Nostr backup belongs to a different wallet identity");
+      if (remote.revisionHash === local.revisionHash) {
+        await this._finishProfileVerification(local, localSource);
+      } else if (
+        remote.parentRevisionHash === local.revisionHash ||
+        remote.revisionHistory?.includes(local.revisionHash ?? "")
+      ) {
+        await this._finishProfileVerification(remote, "newer Nostr revision");
+      } else if (
+        local.parentRevisionHash === remote.revisionHash ||
+        local.revisionHistory?.includes(remote.revisionHash ?? "")
+      ) {
+        await this._finishProfileVerification(local, "newer local revision");
+      } else {
+        this.profile = local;
+        this._conflictRemoteProfile = remote;
+        this.status = "Profile revisions conflict";
+        this._emitProfileVerification({
+          state: "conflict",
+          profile: local,
+          remoteProfile: remote,
+          message: "Local and Nostr revisions have separate histories.",
+        });
+      }
+    } catch (error) {
+      this.status = "Profile loaded; Nostr verification unavailable";
+      this._emitProfileVerification({
+        state: "unavailable",
+        profile: localProfile,
+        message: error instanceof Error ? error.message : "Unable to verify Nostr backup",
+      });
+    }
+  }
+
+  private async _resolveProfileConflict(source?: "local" | "nostr"): Promise<void> {
+    if (!source || !this.profile || !this._conflictRemoteProfile || !this._verificationKey) return;
+    const remote = this._conflictRemoteProfile;
+    const selected = source === "nostr" ? remote : this.profile;
+    const other = source === "nostr" ? this.profile : remote;
+    const resolved = await createNextProfileRevision(
+      selected,
+      other.revisionHash ? [other.revisionHash] : [],
+    );
+    await this._finishProfileVerification(resolved, `conflict resolved using ${source}`);
+    this.dispatchEvent(
+      new CustomEvent("profile-conflict-resolved", {
+        detail: { state: "verified", profile: resolved },
+        bubbles: true,
+        composed: true,
+      }),
+    );
   }
 
   // Ed25519 signatures are deterministic, so only this wallet can recreate the same key on any device.
@@ -466,7 +698,6 @@ export class WalletConnect extends LitElement {
         break;
       } catch (error) {
         lastError = error;
-        console.warn("[WalletConnect] signData rejected for an address, trying next:", error);
       }
     }
     if (!signature) {
@@ -524,13 +755,14 @@ export class WalletConnect extends LitElement {
       if (payload.exp <= Date.now()) throw new Error("Session expired");
       const profile = await loadProfile();
       if (!profile) throw new Error("No profile for session");
+      if (profile.did !== payload.did) throw new Error("Session DID does not match the active profile");
       // Persistence: encrypted token survives reloads; wallet re-enable only needed after expiry/logout.
       this.sessionToken = session.ciphertext;
       this.did = payload.did;
       this.profile = profile;
+      this._verificationKey = walletKey;
       this.isLoggedIn = true;
-      this.status = this.detectedWallets.length > 0 ? "Logged in" : "Reconnect to continue";
-      const backup = await syncProfileBackups(profile);
+      this.status = "Verifying profile with Nostr...";
       this.dispatchEvent(
         new CustomEvent("wallet-connected", {
           detail: { wallet: this.walletName || this.selectedWallet || "session" },
@@ -540,18 +772,12 @@ export class WalletConnect extends LitElement {
       );
       this.dispatchEvent(
         new CustomEvent("profile-ready", {
-          detail: { did: payload.did, profile },
+          detail: { did: payload.did, profile, verified: false },
           bubbles: true,
           composed: true,
         }),
       );
-      this.dispatchEvent(
-        new CustomEvent("backup-status-updated", {
-          detail: { backup: backup.status },
-          bubbles: true,
-          composed: true,
-        }),
-      );
+      await this._verifyProfileWithNostr(profile, walletKey, "local IndexedDB session");
       return true;
     } catch {
       await this._clearSessionRecord();
@@ -582,6 +808,8 @@ export class WalletConnect extends LitElement {
     this.profile = null;
     this.sessionToken = null;
     this.isLoggedIn = false;
+    this._verificationKey = null;
+    this._conflictRemoteProfile = null;
     this.walletName = "";
     this.status = this.detectedWallets.length > 0 ? "Ready to connect" : "Disconnected";
     this.dispatchEvent(
@@ -593,12 +821,6 @@ export class WalletConnect extends LitElement {
   }
 
   override render() {
-    console.log(
-      "[WalletConnect] render() called - status:",
-      this.status,
-      "isConnecting:",
-      this.isConnecting,
-    );
     const wallets = this.detectedWallets;
 
     return html`
@@ -638,19 +860,39 @@ export class WalletConnect extends LitElement {
           </div>
         </div>
 
+        ${
+          wallets.length === 0
+            ? html`<section class="setup-guide" aria-labelledby="wallet-setup-title">
+              <p class="wallet-title" id="wallet-setup-title">No Cardano wallet detected</p>
+              <p>This app connects through CIP-30, the Cardano wallet-to-dApp bridge. A wallet must inject a provider into this page; having a wallet app installed is not enough if you open the site in a regular browser tab.</p>
+              <p><strong>Android:</strong> install <a href="https://eternl.io/" target="_blank" rel="noreferrer">Eternl</a> or <a href="https://vespr.xyz/download" target="_blank" rel="noreferrer">VESPR</a>, open this site from that wallet's built-in dApp browser, and keep Tailscale connected.</p>
+              <p><strong>iPhone/iPad:</strong> use a Cardano wallet's built-in dApp browser, such as Eternl or VESPR, then open this same HTTPS site from inside the wallet.</p>
+              <p><strong>Desktop Brave:</strong> Brave's built-in wallet is only usable here if it exposes a Cardano CIP-30 provider. You can keep using Brave and add the <a href="https://chromewebstore.google.com/detail/lace/gafhhkghbfjjkeiendhlofajokpaflmk" target="_blank" rel="noreferrer">Lace</a> or <a href="https://eternl.io/" target="_blank" rel="noreferrer">Eternl</a> browser extension; then refresh this page.</p>
+              <p><strong>First time:</strong> create a Cardano wallet in the selected wallet app or extension and store its recovery phrase offline. Never enter the recovery phrase into this site. Basic profile login needs no ADA transaction; wallet connection and a separate message-signing approval are required.</p>
+            </section>`
+            : html``
+        }
+
         <p class="wallet-meta">DID: ${this.did || "Not derived yet"}</p>
         <p class="wallet-meta">Alias: ${this.profile?.alias || "No profile loaded"}</p>
+        <details>
+          <summary>Device and wallet diagnostics</summary>
+          <div class="diagnostics">
+            <p class="diagnostics-output">${this._diagnosticsReport}</p>
+            <div class="diagnostics-actions">
+              <button id="diagnostics-scan-button" type="button">Scan for wallets</button>
+              <button id="diagnostics-copy-button" type="button">Copy diagnostics</button>
+            </div>
+            ${this.diagnosticsMessage ? html`<p class="wallet-meta" role="status">${this.diagnosticsMessage}</p>` : html``}
+          </div>
+        </details>
       </section>
     `;
   }
 }
 
 if (!customElements.get("wallet-connect")) {
-  console.log("[WalletConnect] Registering custom element 'wallet-connect'...");
   customElements.define("wallet-connect", WalletConnect);
-  console.log("[WalletConnect] ✓ Custom element registered successfully");
-} else {
-  console.log("[WalletConnect] Custom element already registered");
 }
 
 export default WalletConnect;

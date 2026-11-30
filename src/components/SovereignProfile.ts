@@ -8,7 +8,7 @@ import {
 } from "../lib/backup.ts";
 import { clearTemporaryIPFSCache, isTemporaryCID, resolveCID, uploadToIPFS } from "../lib/ipfs.ts";
 import { buildStorePrivateDataTx, connectMidnightWallet, submitTx } from "../lib/mesh.ts";
-import { loadProfile, saveProfile } from "../lib/storage.ts";
+import { createNextProfileRevision, loadProfile, saveProfile } from "../lib/storage.ts";
 
 type SovereignProfileRecord = {
   did: string;
@@ -22,18 +22,30 @@ type SovereignProfileRecord = {
   lastUpgradeStatus?: string;
   profileVersion?: number;
   updatedAt?: number;
+  revisionHash?: string;
+  parentRevisionHash?: string | null;
+  revisionHistory?: string[];
   createdAt: number;
 };
 
-type ProfileReadyEvent = CustomEvent<{ did: string; profile: SovereignProfileRecord | null }>;
+type ProfileReadyEvent = CustomEvent<{
+  did: string;
+  profile: SovereignProfileRecord | null;
+  verified?: boolean;
+}>;
 type WalletConnectedEvent = CustomEvent<{ wallet: string }>;
+type ProfileVerificationEvent = CustomEvent<{
+  state: "verified" | "verifying" | "unavailable" | "conflict";
+  profile?: SovereignProfileRecord;
+  remoteProfile?: SovereignProfileRecord;
+  message?: string;
+}>;
 type ProfileRecord = { id: "me"; walletKeyB64: string };
 
 export class SovereignProfile extends LitElement {
   static properties = {
     profile: { state: true },
     isEditing: { type: Boolean },
-    ipfsCid: { state: true },
     isUploading: { state: true },
     uploadError: { state: true },
     isUpgradingVault: { state: true },
@@ -42,6 +54,9 @@ export class SovereignProfile extends LitElement {
     isRestoringBackup: { state: true },
     backupStatusText: { state: true },
     backupError: { state: true },
+    profileVerified: { state: true },
+    verificationState: { state: true },
+    conflictProfile: { state: true },
   };
 
   static override styles = css`
@@ -148,7 +163,6 @@ export class SovereignProfile extends LitElement {
 
   declare profile: SovereignProfileRecord | null;
   declare isEditing: boolean;
-  declare ipfsCid: string | null;
   declare isUploading: boolean;
   declare uploadError: string | null;
   declare isUpgradingVault: boolean;
@@ -157,14 +171,33 @@ export class SovereignProfile extends LitElement {
   declare isRestoringBackup: boolean;
   declare backupStatusText: string | null;
   declare backupError: string | null;
+  declare profileVerified: boolean;
+  declare verificationState: "verified" | "verifying" | "unavailable" | "conflict";
+  declare conflictProfile: SovereignProfileRecord | null;
   private _walletKey: Uint8Array | null;
   private _connectedWallet: string | null;
+
+  private get ipfsCid(): string | null {
+    return this.profile?.ipfsCid ?? null;
+  }
 
   private readonly _onProfileReady = (event: Event) => {
     const custom = event as ProfileReadyEvent;
     this.profile = custom.detail?.profile ?? null;
+    this.profileVerified = custom.detail?.verified ?? false;
+    this.verificationState = this.profileVerified ? "verified" : "verifying";
+    this.conflictProfile = null;
     this._walletKey = null;
-    void this.loadProfileFromStorage();
+    void this._refreshBackupStatus();
+  };
+
+  private readonly _onProfileVerification = (event: Event) => {
+    const detail = (event as ProfileVerificationEvent).detail;
+    this.verificationState = detail.state;
+    this.profileVerified = detail.state === "verified";
+    this.conflictProfile = detail.remoteProfile ?? null;
+    if (detail.profile) this.profile = detail.profile;
+    this.backupError = detail.message ?? null;
   };
 
   private readonly _onWalletDisconnected = () => {
@@ -175,6 +208,9 @@ export class SovereignProfile extends LitElement {
     this._connectedWallet = null;
     this.isUpgradingVault = false;
     this.vaultStatus = null;
+    this.profileVerified = false;
+    this.verificationState = "verifying";
+    this.conflictProfile = null;
   };
 
   private readonly _onWalletConnected = (event: Event) => {
@@ -187,7 +223,6 @@ export class SovereignProfile extends LitElement {
     super();
     this.profile = null;
     this.isEditing = false;
-    this.ipfsCid = null;
     this.isUploading = false;
     this.uploadError = null;
     this.isUpgradingVault = false;
@@ -196,14 +231,11 @@ export class SovereignProfile extends LitElement {
     this.isRestoringBackup = false;
     this.backupStatusText = null;
     this.backupError = null;
+    this.profileVerified = false;
+    this.verificationState = "verifying";
+    this.conflictProfile = null;
     this._walletKey = null;
     this._connectedWallet = null;
-  }
-
-  override updated(changed: Map<string, unknown>): void {
-    if (changed.has("profile")) {
-      this.ipfsCid = this.profile?.ipfsCid ?? null;
-    }
   }
 
   private _fromBase64(value: string): Uint8Array {
@@ -231,7 +263,8 @@ export class SovereignProfile extends LitElement {
     window.addEventListener("profile-ready", this._onProfileReady);
     window.addEventListener("wallet-connected", this._onWalletConnected);
     window.addEventListener("wallet-disconnected", this._onWalletDisconnected);
-    void this.loadProfileFromStorage();
+    window.addEventListener("profile-verification", this._onProfileVerification);
+    window.addEventListener("profile-conflict-resolved", this._onProfileVerification);
   }
 
   override disconnectedCallback(): void {
@@ -239,6 +272,8 @@ export class SovereignProfile extends LitElement {
       window.removeEventListener("profile-ready", this._onProfileReady);
       window.removeEventListener("wallet-connected", this._onWalletConnected);
       window.removeEventListener("wallet-disconnected", this._onWalletDisconnected);
+      window.removeEventListener("profile-verification", this._onProfileVerification);
+      window.removeEventListener("profile-conflict-resolved", this._onProfileVerification);
     }
     super.disconnectedCallback();
   }
@@ -259,7 +294,7 @@ export class SovereignProfile extends LitElement {
   }
 
   async shareViaIpfs(): Promise<void> {
-    if (typeof window === "undefined" || !this.profile || this.isUploading) return;
+    if (typeof window === "undefined" || !this.profile || !this.profileVerified || this.isUploading) return;
     this.isUploading = true;
     this.uploadError = null;
     try {
@@ -281,16 +316,12 @@ export class SovereignProfile extends LitElement {
   }
 
   async saveProfileToStorage(): Promise<void> {
-    if (typeof window === "undefined" || !this.profile) return;
+    if (typeof window === "undefined" || !this.profile || !this.profileVerified) return;
     if (!this._walletKey) {
       this._walletKey = await this._getStoredWalletKey();
       if (!this._walletKey) return;
     }
-    const nextProfile: SovereignProfileRecord = {
-      ...this.profile,
-      profileVersion: (this.profile.profileVersion ?? 0) + 1,
-      updatedAt: Date.now(),
-    };
+    const nextProfile = (await createNextProfileRevision(this.profile)) as SovereignProfileRecord;
     this.profile = nextProfile;
     // Public profile stored encrypted locally - DID derived client-side, no central authority.
     await saveProfile({ ...nextProfile, walletPublicKey: this._walletKey });
@@ -328,7 +359,7 @@ export class SovereignProfile extends LitElement {
   }
 
   async syncBackups(): Promise<void> {
-    if (!this.profile || this.isSyncingBackups) return;
+    if (!this.profile || !this.profileVerified || this.isSyncingBackups) return;
     this.isSyncingBackups = true;
     this.backupError = null;
     try {
@@ -376,7 +407,7 @@ export class SovereignProfile extends LitElement {
   }
 
   async restoreFromBackup(): Promise<void> {
-    if (!this.profile || this.isRestoringBackup) return;
+    if (!this.profile || !this.profileVerified || this.isRestoringBackup) return;
     this.isRestoringBackup = true;
     this.backupError = null;
     try {
@@ -400,7 +431,7 @@ export class SovereignProfile extends LitElement {
   }
 
   toggleEdit(): void {
-    if (!this.profile) return;
+    if (!this.profile || !this.profileVerified) return;
     if (this.isEditing) {
       void this.saveProfileToStorage();
     }
@@ -408,14 +439,18 @@ export class SovereignProfile extends LitElement {
   }
 
   handleInputChange(event: Event): void {
-    if (!this.profile) return;
+    if (!this.profile || !this.profileVerified) return;
     const target = event.currentTarget as HTMLInputElement | HTMLTextAreaElement;
     const key = target.name as "alias" | "bio";
     this.profile = { ...this.profile, [key]: target.value };
   }
 
+  private _resolveProfileConflict(source: "local" | "nostr"): void {
+    window.dispatchEvent(new CustomEvent("profile-conflict-choice", { detail: { source } }));
+  }
+
   async upgradeToPrivateVault(): Promise<void> {
-    if (typeof window === "undefined" || !this.profile || this.isUpgradingVault) return;
+    if (typeof window === "undefined" || !this.profile || !this.profileVerified || this.isUpgradingVault) return;
 
     this.isUpgradingVault = true;
     this.vaultStatus = null;
@@ -496,6 +531,43 @@ export class SovereignProfile extends LitElement {
         <p class="value">
           Public profile stored encrypted locally - DID derived client-side, no central authority.
         </p>
+        ${
+          !this.profileVerified
+            ? html`<p class="hint" role="status">
+              ${this.verificationState === "verifying"
+                ? "Checking the latest Nostr revision. Profile changes are locked until verification completes."
+                : this.verificationState === "conflict"
+                  ? "Local and Nostr revisions have diverged. Choose which version to keep before editing."
+                  : "Nostr could not be reached. Profile changes remain locked until verification succeeds."}
+            </p>`
+            : html``
+        }
+        ${
+          this.verificationState === "unavailable"
+            ? html`<button
+              type="button"
+              @click=${() => window.dispatchEvent(new CustomEvent("profile-verification-retry"))}
+            >Retry Nostr verification</button>`
+            : html``
+        }
+        ${
+          this.verificationState === "conflict" && this.conflictProfile
+            ? html`<div class="field">
+              <span class="label">Nostr revision preview</span>
+              <p class="value">Alias: ${this.conflictProfile.alias || "Sovereign User"}</p>
+              <p class="value">Bio: ${this.conflictProfile.bio || "No bio yet"}</p>
+              <p class="value">Updated: ${this.conflictProfile.updatedAt ? new Date(this.conflictProfile.updatedAt).toLocaleString() : "unknown"}</p>
+              <div class="actions">
+                <button type="button" @click=${() => this._resolveProfileConflict("local")}>
+                  Keep local revision (${this.profile.profileVersion ?? 1})
+                </button>
+                <button type="button" @click=${() => this._resolveProfileConflict("nostr")}>
+                  Use Nostr revision (${this.conflictProfile?.profileVersion ?? 1})
+                </button>
+              </div>
+            </div>`
+            : html``
+        }
         <div class="field">
           <span class="label">DID</span>
           <p class="value">${this.profile.did}</p>
@@ -504,7 +576,7 @@ export class SovereignProfile extends LitElement {
           <span class="label">Alias</span>
           ${
             this.isEditing
-              ? html`<input name="alias" .value=${this.profile.alias} @input=${this.handleInputChange} />`
+              ? html`<input name="alias" .value=${this.profile.alias} ?disabled=${!this.profileVerified} @input=${this.handleInputChange} />`
               : html`<p class="value">${this.profile.alias || "Sovereign User"}</p>`
           }
         </div>
@@ -512,7 +584,7 @@ export class SovereignProfile extends LitElement {
           <span class="label">Bio</span>
           ${
             this.isEditing
-              ? html`<textarea name="bio" .value=${this.profile.bio ?? ""} @input=${this.handleInputChange}></textarea>`
+              ? html`<textarea name="bio" .value=${this.profile.bio ?? ""} ?disabled=${!this.profileVerified} @input=${this.handleInputChange}></textarea>`
               : html`<p class="value">${this.profile.bio || "No bio yet"}</p>`
           }
         </div>
@@ -550,14 +622,14 @@ export class SovereignProfile extends LitElement {
         ${this.backupStatusText ? html`<p class="hint">${this.backupStatusText}</p>` : html``}
         ${this.backupError ? html`<p class="error">${this.backupError}</p>` : html``}
         <div class="actions">
-          <button type="button" @click=${this.toggleEdit}>${this.isEditing ? "Save" : "Edit"}</button>
-          <button type="button" ?disabled=${this.isUploading} @click=${this.shareViaIpfs}>
+          <button type="button" ?disabled=${!this.profileVerified} @click=${this.toggleEdit}>${this.isEditing ? "Save" : "Edit"}</button>
+          <button type="button" ?disabled=${!this.profileVerified || this.isUploading} @click=${this.shareViaIpfs}>
             ${this.isUploading ? "Uploading..." : "Share via IPFS"}
           </button>
-          <button type="button" ?disabled=${this.isSyncingBackups} @click=${this.syncBackups}>
+          <button type="button" ?disabled=${!this.profileVerified || this.isSyncingBackups} @click=${this.syncBackups}>
             ${this.isSyncingBackups ? "Syncing..." : "Sync Now"}
           </button>
-          <button type="button" ?disabled=${this.isRestoringBackup} @click=${this.restoreFromBackup}>
+          <button type="button" ?disabled=${!this.profileVerified || this.isRestoringBackup} @click=${this.restoreFromBackup}>
             ${this.isRestoringBackup ? "Restoring..." : "Restore from Backup"}
           </button>
           ${
@@ -566,7 +638,7 @@ export class SovereignProfile extends LitElement {
               : html`
                 <button
                   type="button"
-                  ?disabled=${this.isUpgradingVault}
+                  ?disabled=${!this.profileVerified || this.isUpgradingVault}
                   @click=${this.upgradeToPrivateVault}
                 >
                   ${this.isUpgradingVault ? "Upgrading..." : "Upgrade to Private Vault"}

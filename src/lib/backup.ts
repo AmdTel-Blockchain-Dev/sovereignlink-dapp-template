@@ -61,7 +61,12 @@ function hasDivergence(snapshots: BackupSnapshotMetadata[]): boolean {
   if (!local) return false;
   return providers.some((provider) => {
     const remote = getLatestSnapshot(snapshots, provider.id);
-    return remote && remote.source !== "temporary" && remote.ciphertextHash !== local.ciphertextHash;
+    return (
+      remote &&
+      remote.source !== "temporary" &&
+      remote.status === "ok" &&
+      remote.ciphertextHash !== local.ciphertextHash
+    );
   });
 }
 
@@ -128,11 +133,12 @@ export async function syncProfileBackups(profile: SovereignProfile): Promise<Bac
     }
     try {
       const put = await provider.put(snapshot.ciphertext);
-      if (provider.id === "ipfs") latestCid = put.ref;
+      if (provider.id === "ipfs") latestCid = put.ref ?? null;
       index.snapshots = mergeSnapshot(index.snapshots, {
         source: put.source,
         provider: provider.id,
         cid: put.ref,
+        response: put.response,
         ciphertextHash: snapshot.ciphertextHash,
         profileVersion,
         updatedAt: now,

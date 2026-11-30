@@ -67,6 +67,11 @@ void Layout;
           <p class="v" id="backup-last-sync">never</p>
         </div>
       </div>
+      <div class="provider-status" aria-live="polite">
+        <p class="k">Nostr Backup</p>
+        <p class="v" id="nostr-backup-status">Not yet synced</p>
+        <p class="v provider-relays" id="nostr-relay-details">No relay response recorded.</p>
+      </div>
     </section>
 
     <section class="dashboard-card stub-card">
@@ -142,6 +147,16 @@ void Layout;
       display: grid;
       gap: var(--size-3);
       grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .provider-status {
+      margin-block-start: var(--size-4);
+      padding-block-start: var(--size-3);
+      border-block-start: var(--border-size-1) solid var(--color-border);
+    }
+    .provider-relays {
+      color: var(--color-text-muted);
+      font-size: var(--font-size-0);
+      overflow-wrap: anywhere;
     }
     .k {
       margin: 0;
@@ -221,8 +236,32 @@ void Layout;
     const backupSourceEl = document.getElementById("backup-source");
     const backupDivergenceEl = document.getElementById("backup-divergence");
     const backupLastSyncEl = document.getElementById("backup-last-sync");
+    const nostrBackupStatusEl = document.getElementById("nostr-backup-status");
+    const nostrRelayDetailsEl = document.getElementById("nostr-relay-details");
     const walletConnectCard = document.getElementById("wallet-connect-card");
     const loggedInCards = document.getElementById("logged-in-cards");
+
+    type BackupDashboardStatus = {
+      preferredSource?: "ipfs" | "local" | "temporary" | "nostr";
+      diverged?: boolean;
+      lastSyncedAt?: number;
+      snapshots?: Array<{
+        provider?: string;
+        source?: string;
+        status?: "ok" | "degraded";
+        durable?: boolean;
+        updatedAt?: number;
+        response?: {
+          attempted: number;
+          accepted: number;
+          relays: Array<{
+            relay: string;
+            status: "accepted" | "rejected" | "no response";
+            message?: string;
+          }>;
+        };
+      }>;
+    };
 
     const setThemeLabel = () => {
       if (!(toggle instanceof HTMLButtonElement)) return;
@@ -242,25 +281,49 @@ void Layout;
         (isShielded ? "Shielded on Midnight" : "Awaiting upgrade");
     };
 
-    const applyBackupStatus = (detail: {
-      preferredSource?: "ipfs" | "local" | "temporary" | "nostr";
-      diverged?: boolean;
-      lastSyncedAt?: number;
-    }) => {
-      if (!backupSourceEl || !backupDivergenceEl || !backupLastSyncEl) return;
-      const preferred = detail.preferredSource || "local";
-      backupSourceEl.textContent =
-        preferred === "ipfs"
-          ? "IPFS primary"
-          : preferred === "nostr"
-            ? "Nostr relays primary"
-            : preferred === "temporary"
-              ? "Session fallback"
-              : "Local fallback";
-      backupDivergenceEl.textContent = detail.diverged ? "Needs manual restore choice" : "Aligned";
-      backupLastSyncEl.textContent = detail.lastSyncedAt
-        ? new Date(detail.lastSyncedAt).toLocaleTimeString()
-        : "never";
+    const applyBackupStatus = (detail: BackupDashboardStatus) => {
+      if (backupSourceEl && backupDivergenceEl && backupLastSyncEl) {
+        const preferred = detail.preferredSource || "local";
+        backupSourceEl.textContent =
+          preferred === "ipfs"
+            ? "IPFS primary"
+            : preferred === "nostr"
+              ? "Nostr relays primary"
+              : preferred === "temporary"
+                ? "Session fallback"
+                : "Local fallback";
+        backupDivergenceEl.textContent = detail.diverged
+          ? "Needs manual restore choice"
+          : "Aligned";
+        backupLastSyncEl.textContent = detail.lastSyncedAt
+          ? new Date(detail.lastSyncedAt).toLocaleTimeString()
+          : "never";
+      }
+
+      if (!nostrBackupStatusEl || !nostrRelayDetailsEl) return;
+      const nostr = detail.snapshots
+        ?.filter((snapshot) => snapshot.provider === "nostr" || snapshot.source === "nostr")
+        .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
+      if (!nostr) {
+        nostrBackupStatusEl.textContent = "Not yet synced";
+        nostrRelayDetailsEl.textContent = "No relay response recorded.";
+        return;
+      }
+
+      const response = nostr.response;
+      const syncedAt = nostr.updatedAt ? new Date(nostr.updatedAt).toLocaleString() : "time unknown";
+      nostrBackupStatusEl.textContent = response
+        ? nostr.status === "ok"
+          ? `Stored on ${response.accepted} of ${response.attempted} relays${nostr.durable ? " (redundant)" : " (not redundant)"} · ${syncedAt}`
+          : `Not confirmed stored · ${response.accepted} of ${response.attempted} relays accepted · ${syncedAt}`
+        : nostr.status === "ok"
+          ? `Stored on relays · ${syncedAt} (details unavailable for this older backup)`
+          : `Storage not confirmed · ${syncedAt}`;
+      nostrRelayDetailsEl.textContent = response?.relays.length
+        ? response.relays
+            .map((relay) => `${relay.relay}: ${relay.status}${relay.message ? ` (${relay.message})` : ""}`)
+            .join(" · ")
+        : "No per-relay response details available.";
     };
 
     // Sovereign/privacy: dashboard state stays in-browser with no tracking or backend sync.
@@ -303,13 +366,7 @@ void Layout;
 
     window.addEventListener("backup-status-updated", (event: Event) => {
       const detail =
-        (event as CustomEvent<{
-          backup?: {
-            preferredSource?: "ipfs" | "local" | "temporary";
-            diverged?: boolean;
-            lastSyncedAt?: number;
-          };
-        }>).detail || {};
+        (event as CustomEvent<{ backup?: BackupDashboardStatus }>).detail || {};
       applyBackupStatus(detail.backup || {});
     });
 

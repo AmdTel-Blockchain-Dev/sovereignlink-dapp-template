@@ -44,7 +44,9 @@ SovereignLink/
 │ │ ├── did.ts # DID + VC helpers
 │ │ ├── storage.ts # Encrypted local profile/session/backup storage
 │ │ ├── ipfs.ts # IPFS encrypted upload with localhost-safe fallback
-│ │ └── backup.ts # Multi-store backup orchestration (IPFS primary + local fallback)
+│ │ ├── backup.ts # Multi-store backup orchestration
+│ │ ├── bech32.ts # Cardano address encoding for wallet compatibility
+│ │ └── providers/ # IPFS and experimental Nostr adapters
 │ └── styles/
 │ └── global.css # Open Props + project tokens
 ├── astro.config.mjs
@@ -54,14 +56,15 @@ SovereignLink/
 
 ## Development Cycle & Workflow (Strictly Follow This)
 
-1. **All development happens in GitHub Codespaces**:
-   - Open repo in Codespaces (devcontainer auto-sets up Node 22, Compact CLI, dependencies).
+1. **Develop locally or in GitHub Codespaces**:
+  - In Codespaces, use the devcontainer for Node and project dependencies.
    - Use GitHub Copilot (chat + inline) for all code generation, refactoring, and debugging.
    - Work on feature branches (`feat/wallet-connect`, `feat/user-vault`, etc.).
 
 2. **Local iteration**:
 
 - Run `pnpm run dev` (or `npm run dev`) → Astro dev server on port 4321.
+- For mobile HTTPS testing, see the README's private Tailscale Serve instructions, including how to stop Serve and Astro. LAN HTTP is not a secure context on the phone.
 - Compile Compact contracts locally with `compact compile`.
 - Test wallet interactions against Midnight Preview / local testnet first.
 
@@ -125,11 +128,13 @@ This workflow keeps feedback loops extremely fast, costs near-zero, and maintain
 - ✅ Shielded UX state: hide upgrade CTA after success and show `Shielded on Midnight ✓` badge
 - ✅ **Conditional dashboard UI**: only Wallet Status card shown when logged out; profile/vault/feed cards revealed on connect; WalletConnect hides on login
 - ✅ **Logout button in SovereignProfile**: dispatches `logout-requested` event; WalletConnect handles session clear and dispatches `wallet-disconnected`
-- ✅ **Multi-store encrypted backup** (`src/lib/backup.ts`): IPFS preferred, local IndexedDB fallback, ciphertext-hash divergence detection, snapshot index (max 12 entries)
-- ✅ **Backup sync triggers**: on every profile save, on wallet connect, and on session restore
+- **Experimental multi-store backup** (`src/lib/backup.ts`): local IndexedDB plus IPFS and Nostr providers, per-DID snapshot index (max 12 entries)
+- **Backup sync triggers**: profile save and manual sync, plus wallet connect and session restore after the Nostr verification path
 - ✅ **Manual Sync Now + Restore from Backup** actions in SovereignProfile with source selection when diverged
 - ✅ **Backup status indicators** in vault card: Backup Source of Truth, Divergence, Last Backup Sync
 - ✅ **IPFS CORS guard**: localhost/127.0.0.1 with `ipfs.io` gateway skips network upload immediately and uses encrypted session fallback
+- Experimental wallet-only Nostr recovery, revision ancestry, local-first verification and conflict selection are implemented but need real-wallet and multi-device testing.
+- Wallet Status includes CIP-30 setup guidance and mobile device diagnostics; no QR pairing is implemented.
 
 Remaining Phase 2 feature work:
 
@@ -138,6 +143,7 @@ Remaining Phase 2 feature work:
 - Minimal sharing feed via `sharing-feed.compact` (bulletin-board style, verifiable attestations)
 - `ShareModal` Lit component for per-field selective disclosure
 - Durable IPFS: replace session fallback with same-origin Netlify function proxy or authenticated Pinata/nft.storage
+- Production-grade key protection, reliable multi-device reconciliation, provider configuration, and real-device wallet testing
 - Optional: Cardano anchoring for public attestations cross-chain
 
 ## Current Phase 2 UI Status (June 2026)
@@ -148,7 +154,7 @@ Remaining Phase 2 feature work:
 - WalletConnect component is wrapped in `<div id="wallet-connect-card">` and hidden on connect, shown again on disconnect.
 - Logout button lives in SovereignProfile's actions row; clicking it dispatches `logout-requested` (bubbles), WalletConnect handles session clear and dispatches `wallet-disconnected`.
 - Vault status card reads from encrypted local profile data and reflects live upgrades and backup sync state without backend polling.
-- Backup status indicators in vault card: **Backup Source of Truth** (IPFS primary / Local fallback / Session fallback), **Backup Divergence** (Aligned / Needs manual restore choice), **Last Backup Sync** (locale time string).
+- Backup status indicators include source, divergence, sync time, and Nostr relay acknowledgement details. Relay acceptance is not a retention guarantee.
 - All dashboard UX state remains client-side; no tracking, no server persistence, and no identity linkage for theme or layout state.
 
 ## Phase 3 – Polish & Production
@@ -210,13 +216,14 @@ Remaining Phase 2 feature work:
 - Session token payload: `{ did, iat, exp }` with 24h expiry, encrypted client-side with the same wallet-derived key material.
 - Persist session in the same IndexedDB object store using a fixed id (`session`) for simple restore.
 - On `connectedCallback`/`firstUpdated`, validate session and restore profile state before forcing wallet re-enable.
-- On reconnect, load existing profile first and only create a default profile when no matching DID record exists.
+- On reconnect, load the DID-scoped profile first; if none exists, query Nostr before creating a default. Profile edits and sync are gated by Nostr verification on connect and session restoration.
 - Logout must clear only local session/auth state and dispatch `wallet-disconnected`; encrypted profile data remains local for next login with the same wallet DID.
+- `sovereignlink-force-logout` in localStorage blocks session restoration after logout. Neither the stored profile nor its local key material is removed.
 
 ### IPFS upload in browser-constrained environments
 
 - `ipfs.io/api/v0/add` rejects browser POST from localhost and most preview origins due to CORS. Do NOT try relay services like `cors.isomorphic-git.org` — also blocked.
-- Guard uploads with `shouldUseSessionFallbackOnly(gateway)`: if `window.location.hostname` is localhost/127.0.0.1 and gateway contains `ipfs.io`, skip network entirely and use encrypted session fallback.
+- `PUBLIC_IPFS_API` and `PUBLIC_IPFS_GATEWAY` configure the upload API and read gateway. The current localhost guard skips configured remote APIs and falls back to session storage; failed uploads also fall back.
 - Temporary fallback CIDs use prefix `temp-session-` and are stored in `sessionStorage` with key prefix `sovereignlink-temp-ipfs:`. They are cleared on logout via `clearTemporaryIPFSCache()`.
 - `isTemporaryCID(cid)` and `resolveCID(cid)` handle both real and session fallback CIDs consistently.
 - For durable uploads, migrate to a same-origin Netlify function proxy or authenticated Pinata/nft.storage API key held by the user.
@@ -235,11 +242,12 @@ Remaining Phase 2 feature work:
 ### Multi-store backup pattern (Phase 2 baseline)
 
 - `src/lib/backup.ts` is the single entry point for backup orchestration. Never call `uploadCiphertextToIPFS` or `saveLocalBackupSnapshot` directly from components.
-- Sync flow: `syncProfileBackups(profile)` → creates encrypted snapshot (ipfsCid stripped) → writes local backup record → uploads to IPFS (or session fallback if localhost) → updates `BackupIndexRecord` (max 12 snapshots, sorted newest-first).
-- Divergence is detected by comparing `ciphertextHash` of latest local and IPFS snapshots. If hashes differ, `BackupStatus.diverged = true`.
-- Restore flow: `getRestoreCandidates()` loads local snapshot + fetches IPFS snapshot payload; component prompts user choice when diverged.
-- All backup records stored in same IndexedDB `sovereignlink-vault/profiles` store under keys `backup-local` and `backup-index`.
-- Preferred source auto-upgrades to `"ipfs"` when a durable IPFS snapshot exists; falls back to `"local"` otherwise.
+- Sync flow: `syncProfileBackups(profile)` creates an encrypted snapshot (ipfsCid stripped), writes a local snapshot, invokes providers registered in `src/lib/providers/index.ts`, and stores a maximum of 12 snapshot entries.
+- The index is local metadata, not a remote source-of-truth. Existing divergence compares randomized ciphertext hashes and is not a reliable equality check for separately encrypted equivalent data.
+- `getRestoreCandidates()` loads the local snapshot and indexed remote candidates; Nostr wallet-only recovery also queries relays without a local index.
+- IndexedDB `sovereignlink-vault/profiles` uses `profile:<did>`, `backup-local:<did>` and `backup-index:<did>`; `me` and `session` refer to the active profile and session.
+- Nostr kind 30078 events use a wallet-derived signing key. Relay responses are recorded in the backup index and displayed in the vault card; acceptance does not guarantee persistence or freshness.
+- Profile revision hashes, parent and up to 64 ancestor hashes guide local/Nostr reconciliation. Connect and session restore show local data read-only while checking all configured relays; unavailable relays and divergent histories keep profile actions locked. This is experimental and needs tests for concurrency, stale replies and logout races.
 - Emit `backup-status-updated` event (bubbles, composed) from components after every sync so dashboard can reflect current state without polling.
 
 ### Logout event flow (current baseline)
@@ -275,16 +283,16 @@ Remaining Phase 2 feature work:
 
 ### DID derivation from CIP-30 wallet
 
-- Call `wallet.getUsedAddresses()` (fallback `getUnusedAddresses()`), take the first address.
-- Derive: `did:midnight:<sha256hex(firstAddress)>` — deterministic, zero-cost, no on-chain transaction.
-- Store the raw wallet key (base64) in IndexedDB `profiles` for later encryption/decryption operations.
-- Never log or expose raw key material beyond the encrypted store.
+- Current connect code hashes `getPubKey()` or `getChangeAddress()` and includes the provider name in `did:midnight:<provider>-<hash-prefix>`; it falls back to a timestamp if neither is available. Identity stability and cross-provider recovery are therefore not guaranteed.
+- `signData` signs a challenge containing the DID using the first accepted reward/used/unused/change address; the entire returned signature is hashed to produce local vault key material. Wallet encoding and address choice may differ across devices.
+- `walletKeyB64` is stored in IndexedDB alongside ciphertext. It is not secret from an attacker or malicious script with access to the origin's storage; do not describe the local vault as password-protected or production-secure.
+- Do not log wallet addresses, signatures, key material, profile contents, or credentials.
 
 ### IPFS encrypted profile sharing
 
 - Encrypt payload client-side with Web Crypto AES-GCM before any upload attempt.
 - Upload to a public IPFS add endpoint (e.g. `https://ipfs.io/api/v0/add`).
-- If CORS blocks the upload (common in Codespaces/preview origins), fall back to a temporary session-only encrypted CID (`tmp:...`) that is cleared on logout.
+- If upload fails, fall back to a temporary session-only encrypted reference (`temp-session-...`) that is cleared on logout.
 - Only persist the CID in the local encrypted profile — never raw payload.
 - For durable uploads, migrate to authenticated pinning (Pinata / nft.storage) or a same-origin Netlify function proxy.
 
