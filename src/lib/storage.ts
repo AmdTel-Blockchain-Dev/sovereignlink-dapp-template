@@ -10,15 +10,28 @@ export type SovereignProfile = {
   lastUpgradeStatus?: string;
   profileVersion?: number;
   updatedAt?: number;
+  revisionHash?: string;
+  parentRevisionHash?: string | null;
+  revisionHistory?: string[];
   createdAt: number;
 };
 
 type VaultRecord = { id: string; ciphertext: string; walletKeyB64: string };
-export type BackupStore = "ipfs" | "local" | "temporary";
+export type BackupStore = "ipfs" | "local" | "temporary" | "nostr";
 
 export type BackupSnapshotMetadata = {
   source: BackupStore;
+  provider?: string;
   cid?: string;
+  response?: {
+    attempted: number;
+    accepted: number;
+    relays: Array<{
+      relay: string;
+      status: "accepted" | "rejected" | "no response";
+      message?: string;
+    }>;
+  };
   ciphertextHash: string;
   profileVersion: number;
   updatedAt: number;
@@ -88,6 +101,62 @@ async function hashString(value: string): Promise<string> {
   const bytes = new TextEncoder().encode(value);
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   return toHex(digest);
+}
+
+function revisionContent(profile: SovereignProfile, parentRevisionHash: string | null): string {
+  return JSON.stringify({
+    parentRevisionHash,
+    did: profile.did,
+    alias: profile.alias,
+    bio: profile.bio ?? "",
+    avatarCid: profile.avatarCid ?? "",
+    vaultTier: profile.vaultTier ?? "local",
+    lastCommitment: profile.lastCommitment ?? "",
+    lastUpgradeTx: profile.lastUpgradeTx ?? "",
+    lastUpgradeStatus: profile.lastUpgradeStatus ?? "",
+    createdAt: profile.createdAt,
+  });
+}
+
+export async function ensureProfileRevision(profile: SovereignProfile): Promise<SovereignProfile> {
+  let parentRevisionHash = profile.parentRevisionHash ?? null;
+  let revisionHistory = profile.revisionHistory ?? [];
+  let expectedRevisionHash = await hashString(revisionContent(profile, parentRevisionHash));
+  if (profile.revisionHash && profile.revisionHash !== expectedRevisionHash) {
+    parentRevisionHash = null;
+    revisionHistory = [];
+    expectedRevisionHash = await hashString(revisionContent(profile, null));
+  }
+  return {
+    ...profile,
+    profileVersion: profile.profileVersion ?? 1,
+    revisionHash: expectedRevisionHash,
+    parentRevisionHash,
+    revisionHistory,
+  };
+}
+
+export async function createNextProfileRevision(
+  profile: SovereignProfile,
+  additionalAncestors: string[] = [],
+): Promise<SovereignProfile> {
+  const currentRevisionHash =
+    profile.revisionHash ??
+    (await hashString(revisionContent(profile, profile.parentRevisionHash ?? null)));
+  const next: SovereignProfile = {
+    ...profile,
+    profileVersion: (profile.profileVersion ?? 0) + 1,
+    updatedAt: Date.now(),
+    parentRevisionHash: currentRevisionHash,
+    revisionHistory: [...new Set([
+      ...(profile.revisionHistory ?? []),
+      ...additionalAncestors,
+      currentRevisionHash,
+    ])].slice(-64),
+    revisionHash: undefined,
+  };
+  next.revisionHash = await hashString(revisionContent(next, next.parentRevisionHash ?? null));
+  return next;
 }
 
 export async function encrypt(data: unknown, key: Uint8Array): Promise<string> {
